@@ -134,38 +134,52 @@ def to_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def get_nested_name(item: dict[str, Any], key: str) -> str | None:
+    val = item.get(key)
+    if isinstance(val, dict):
+        name = val.get("name")
+        return str(name) if name is not None else None
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
 def extract_match_fields(item: dict[str, Any]) -> dict[str, Any]:
     """Extrait les champs utiles avec repli souple selon la structure retournée par le scraper."""
     home_team = (
         item.get("homeTeamName")
         or item.get("home_team")
-        or (item.get("homeTeam") or {}).get("name")
+        or get_nested_name(item, "homeTeam")
         or "Home"
     )
     away_team = (
         item.get("awayTeamName")
         or item.get("away_team")
-        or (item.get("awayTeam") or {}).get("name")
+        or get_nested_name(item, "awayTeam")
         or "Away"
     )
 
-    status = str(
+    status_raw = (
         item.get("status")
         or item.get("matchStatus")
         or item.get("period")
-        or (item.get("statusDetail") or {}).get("description")
+        or get_nested_name(item, "statusDetail")
         or ""
-    ).strip()
+    )
+    status = str(status_raw).strip()
+
+    home_score_detail = item.get("homeScoreDetail") if isinstance(item.get("homeScoreDetail"), dict) else {}
+    away_score_detail = item.get("awayScoreDetail") if isinstance(item.get("awayScoreDetail"), dict) else {}
 
     home_score = to_int(
         item.get("homeScore")
         if item.get("homeScore") is not None
-        else (item.get("home_score") if item.get("home_score") is not None else (item.get("homeScoreDetail") or {}).get("current"))
+        else (item.get("home_score") if item.get("home_score") is not None else home_score_detail.get("current"))
     )
     away_score = to_int(
         item.get("awayScore")
         if item.get("awayScore") is not None
-        else (item.get("away_score") if item.get("away_score") is not None else (item.get("awayScoreDetail") or {}).get("current"))
+        else (item.get("away_score") if item.get("away_score") is not None else away_score_detail.get("current"))
     )
 
     home_xg = to_float(
@@ -187,7 +201,7 @@ def extract_match_fields(item: dict[str, Any]) -> dict[str, Any]:
     tournament = (
         item.get("tournamentName")
         or item.get("league")
-        or (item.get("tournament") or {}).get("name")
+        or get_nested_name(item, "tournament")
         or ""
     )
 
