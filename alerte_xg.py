@@ -1,12 +1,14 @@
 import os
 import sys
+import time as pytime
 import requests
 
 
-# --- Configuration des règles à la mi-temps (Halftime) ---
-XG_EQUIPE_MIN = 0.40   # Au moins une équipe >= 0.40 d'xG
-ECART_XG_MIN = 0.35    # Écart |home_xg - away_xg| >= 0.35
-MAX_ECART_BUTS = 1     # Écart de buts au score maximum autorisé (<= 1)
+# --- Configuration des règles ---
+XG_EQUIPE_MIN = 0.40       # Au moins une équipe >= 0.40 d'xG
+ECART_XG_MIN = 0.35        # Écart |home_xg - away_xg| >= 0.35
+MAX_ECART_BUTS = 1         # Écart de buts au score maximum autorisé (<= 1)
+MAX_MINUTES_2MT = 15.0     # Écart max (en minutes) entre l'heure actuelle et le début de la 2e période
 
 
 def get_env_var(name: str, required: bool = True) -> str:
@@ -31,16 +33,64 @@ def to_float(value):
         return None
 
 
-def is_halftime(item: dict) -> bool:
+def elapsed_minutes_since_period_start(item: dict):
+    """
+    Calcule le nombre de minutes écoulées depuis time.currentPeriodStartTimestamp.
+    Retourne un float ou None si le timestamp est absent/invalide.
+    """
+    time_obj = item.get("time")
+    if not isinstance(time_obj, dict):
+        return None
+
+    start_ts = to_float(time_obj.get("currentPeriodStartTimestamp"))
+    if start_ts is None or start_ts <= 0:
+        return None
+
+    elapsed_sec = max(0.0, pytime.time() - start_ts)
+    return elapsed_sec / 60.0
+
+
+def is_second_half(item: dict) -> bool:
     status_desc = str(item.get("statusDescription") or "").strip().lower()
-    return status_desc == "halftime"
+    if any(k in status_desc for k in ("2nd half", "second half", "2st half")):
+        return True
+
+    status_obj = item.get("status")
+    if isinstance(status_obj, dict):
+        s_desc = str(status_obj.get("description") or "").strip().lower()
+        s_type = str(status_obj.get("type") or "").strip().lower()
+        if any(k in s_desc for k in ("2nd half", "second half")) or s_type == "inprogress":
+            for side in ("homeScore", "awayScore"):
+                sc = item.get(side)
+                if isinstance(sc, dict) and sc.get("period2") is not None:
+                    return True
+            changes = item.get("changes")
+            if isinstance(changes, dict) and isinstance(changes.get("changes"), list):
+                if any("period2" in str(c).lower() for c in changes["changes"]):
+                    return True
+    return False
+
+
+def match_status_ok(item: dict):
+    """
+    Retourne (True, "HT") si le match est à la mi-temps,
+    (True, "2MT ~XXm (+YYm)") si en 2e mi-temps avec <= MAX_MINUTES_2MT écoulées,
+    sinon (False, None).
+    """
+    status_desc = str(item.get("statusDescription") or "").strip().lower()
+    if status_desc == "halftime":
+        return True, "HT"
+
+    if is_second_half(item):
+        elapsed_min = elapsed_minutes_since_period_start(item)
+        if elapsed_min is not None and elapsed_min <= MAX_MINUTES_2MT:
+            est_match_min = 45.0 + elapsed_min
+            return True, f"2MT ~{est_match_min:.0f}' (+{elapsed_min:.1f}m)"
+
+    return False, None
 
 
 def extract_expected_goals(statistics, preferred_periods=("1ST", "ALL")):
-    """
-    Parcourt item['statistics'] pour extraire (home_xg, away_xg) depuis 'Expected goals'.
-    Priorise les périodes dans preferred_periods ('1ST' puis 'ALL'), avec repli sur toute période.
-    """
     if not isinstance(statistics, list) or not statistics:
         return None, None
 
@@ -215,22 +265,29 @@ def main():
     )
     print(f"[INFO] Total d'items récupérés depuis Apify : {len(items)}")
 
-    halftime_items = [it for it in items if isinstance(it, dict) and is_halftime(it)]
-    print(f"[INFO] Matchs avec statusDescription == 'Halftime' : {len(halftime_items)}")
+    candidate_items = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ok_time, fenetre_label = match_status_ok(it)
+        if ok_time:
+            candidate_items.append((it, fenetre_label))
+
+    print(f"[INFO] Matchs éligibles (Halftime ou 2MT <= {MAX_MINUTES_2MT:.0f}m depuis début 2MT) : {len(candidate_items)}")
 
     alerts_sent = 0
-    for item in halftime_items:
+    for item, fenetre_label in candidate_items:
         match_id = item.get("id", "N/A")
         home_team = get_team_name(item, "home", "Home")
         away_team = get_team_name(item, "away", "Away")
         tournament = get_tournament_name(item)
         score_text = get_score_text(item)
-        status_desc = item.get("statusDescription", "Halftime")
+        status_desc = item.get("statusDescription", fenetre_label)
 
         home_xg, away_xg = extract_expected_goals(item.get("statistics"))
         print(
             f"[DEBUG] Match {match_id} ({home_team} vs {away_team}) | "
-            f"Status={status_desc} | Score={score_text} | xG=({home_xg}, {away_xg})"
+            f"Fenêtre={fenetre_label} ({status_desc}) | Score={score_text} | xG=({home_xg}, {away_xg})"
         )
 
         if not ecart_buts_ok(item):
@@ -245,10 +302,10 @@ def main():
         ecart_val = abs(home_xg - away_xg)
 
         message = (
-            f"⚽ <b>ALERTE xG MI-TEMPS (HT)</b>\n"
+            f"⚽ <b>ALERTE xG ({fenetre_label})</b>\n"
             f"🏆 <b>Compétition :</b> {tournament}\n"
             f"🆚 <b>Match :</b> {home_team} vs {away_team}\n"
-            f"⏱ <b>Statut :</b> {status_desc} | <b>Score :</b> {score_text}\n"
+            f"⏱ <b>Statut :</b> {status_desc} ({fenetre_label}) | <b>Score :</b> {score_text}\n"
             f"📊 <b>xG :</b> {home_xg:.2f} - {away_xg:.2f} (Total : <b>{total_val:.2f}</b>)\n"
             f"📈 <b>Écart xG :</b> {ecart_val:.2f}\n"
             f"🆔 <b>ID :</b> <code>{match_id}</code>"
