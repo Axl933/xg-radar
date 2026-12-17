@@ -3,10 +3,9 @@ import sys
 import requests
 
 
-# --- Configuration des seuils xG à la mi-temps (à ajuster selon vos règles) ---
-MIN_TOTAL_XG = 1.5      # Somme xG domicile + xG extérieur minimum (mettre 0.0 pour désactiver)
-MIN_SINGLE_XG = 0.0     # xG minimum pour au moins une des deux équipes (mettre 0.0 pour désactiver)
-REQUIRE_BOTH_XG = True  # True = exige que home_xg et away_xg soient tous deux présents
+# --- Configuration des règles xG à la mi-temps (Halftime) ---
+XG_EQUIPE_MIN = 0.40   # Au moins une équipe >= 0.40
+ECART_XG_MIN = 0.35    # Écart |home_xg - away_xg| >= 0.35
 
 
 def get_env_var(name: str, required: bool = True) -> str:
@@ -44,7 +43,6 @@ def extract_expected_goals(statistics, preferred_periods=("1ST", "ALL")):
     if not isinstance(statistics, list) or not statistics:
         return None, None
 
-    # Indexer les blocs de statistiques par période
     period_blocks = []
     for block in statistics:
         if isinstance(block, dict):
@@ -135,20 +133,13 @@ def get_tournament_name(item: dict) -> str:
 
 
 def matches_xg_rules(home_xg, away_xg) -> bool:
-    if REQUIRE_BOTH_XG and (home_xg is None or away_xg is None):
+    if home_xg is None or away_xg is None:
         return False
 
-    h = home_xg if home_xg is not None else 0.0
-    a = away_xg if away_xg is not None else 0.0
-    total_xg = h + a
-
-    if MIN_TOTAL_XG > 0 and total_xg < MIN_TOTAL_XG:
-        return False
-
-    if MIN_SINGLE_XG > 0 and max(h, a) < MIN_SINGLE_XG:
-        return False
-
-    return True
+    return (
+        max(home_xg, away_xg) >= XG_EQUIPE_MIN
+        and abs(home_xg - away_xg) >= ECART_XG_MIN
+    )
 
 
 def fetch_apify_dataset_items(token: str, dataset_id: str = "", actor_id: str = "") -> list:
@@ -162,7 +153,6 @@ def fetch_apify_dataset_items(token: str, dataset_id: str = "", actor_id: str = 
         return data if isinstance(data, list) else []
 
     if actor_id:
-        # Récupère le dernier run de l'Actor puis lit son defaultDatasetId
         last_run_url = f"https://api.apify.com/v2/acts/{actor_id}/runs/last"
         run_resp = requests.get(last_run_url, headers=headers, timeout=30)
         run_resp.raise_for_status()
@@ -227,19 +217,19 @@ def main():
         )
 
         if not matches_xg_rules(home_xg, away_xg):
-            print(f"[SKIP] Match {match_id} ignoré (xG manquant ou sous le seuil).")
+            print(f"[SKIP] Match {match_id} ignoré (xG manquant ou hors règles).")
             continue
 
-        h_str = f"{home_xg:.2f}" if home_xg is not None else "N/A"
-        a_str = f"{away_xg:.2f}" if away_xg is not None else "N/A"
-        total_val = (home_xg or 0.0) + (away_xg or 0.0)
+        total_val = home_xg + away_xg
+        ecart_val = abs(home_xg - away_xg)
 
         message = (
             f"⚽ <b>ALERTE xG MI-TEMPS (HT)</b>\n"
             f"🏆 <b>Compétition :</b> {tournament}\n"
             f"🆚 <b>Match :</b> {home_team} vs {away_team}\n"
             f"⏱ <b>Statut :</b> {status_desc} | <b>Score :</b> {score_text}\n"
-            f"📊 <b>xG :</b> {h_str} - {a_str} (Total : <b>{total_val:.2f}</b>)\n"
+            f"📊 <b>xG :</b> {home_xg:.2f} - {away_xg:.2f} (Total : <b>{total_val:.2f}</b>)\n"
+            f"📈 <b>Écart xG :</b> {ecart_val:.2f}\n"
             f"🆔 <b>ID :</b> <code>{match_id}</code>"
         )
 
