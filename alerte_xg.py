@@ -1,322 +1,255 @@
 import os
-import sys
-import time as pytime
+import time
+from typing import Any
 import requests
 
 
-# --- Configuration des règles ---
-XG_EQUIPE_MIN = 0.40       # Au moins une équipe >= 0.40 d'xG
-ECART_XG_MIN = 0.35        # Écart |home_xg - away_xg| >= 0.35
-MAX_ECART_BUTS = 1         # Écart de buts au score maximum autorisé (<= 1)
-MAX_MINUTES_2MT = 15.0     # Écart max (en minutes) entre l'heure actuelle et le début de la 2e période
+def get_env(name: str, required: bool = True) -> str:
+    value = os.environ.get(name, "").strip()
+    if required and not value:
+        raise RuntimeError(f"[ERREUR] Variable d'environnement manquante : {name}")
+    return value
 
 
-def get_env_var(name: str, required: bool = True) -> str:
-    val = os.getenv(name, "").strip()
-    if required and not val:
-        print(f"[ERREUR] Variable d'environnement manquante : {name}", file=sys.stderr)
-        sys.exit(1)
-    return val
+def run_apify_actor_and_fetch_items(
+    token: str,
+    actor_id: str,
+    poll_interval_sec: int = 5,
+    timeout_sec: int = 300,
+) -> list[dict[str, Any]]:
+    """Déclenche un run de l'Actor Apify, attend sa fin et retourne les items du dataset."""
+    safe_actor_id = actor_id.replace("/", "~")
+    start_url = f"https://api.apify.com/v2/acts/{safe_actor_id}/runs"
 
+    print(f"[INFO] Déclenchement du run Apify pour l'Actor : {safe_actor_id}")
+    resp = requests.post(start_url, params={"token": token}, json={}, timeout=30)
+    resp.raise_for_status()
 
-def to_float(value):
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    s = str(value).strip().replace(",", ".")
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
+    run_data = resp.json().get("data", {})
+    run_id = run_data.get("id")
+    dataset_id = run_data.get("defaultDatasetId")
 
+    if not run_id or not dataset_id:
+        raise RuntimeError(f"[ERREUR] Réponse Apify inattendue au démarrage du run : {run_data}")
 
-def elapsed_minutes_since_period_start(item: dict):
-    """
-    Calcule le nombre de minutes écoulées depuis time.currentPeriodStartTimestamp.
-    Retourne un float ou None si le timestamp est absent/invalide.
-    """
-    time_obj = item.get("time")
-    if not isinstance(time_obj, dict):
-        return None
+    print(f"[INFO] Run démarré (run_id={run_id}, dataset_id={dataset_id}). Attente de fin...")
 
-    start_ts = to_float(time_obj.get("currentPeriodStartTimestamp"))
-    if start_ts is None or start_ts <= 0:
-        return None
+    status_url = f"https://api.apify.com/v2/actor-runs/{run_id}"
+    deadline = time.time() + timeout_sec
 
-    elapsed_sec = max(0.0, pytime.time() - start_ts)
-    return elapsed_sec / 60.0
+    while time.time() < deadline:
+        s_resp = requests.get(status_url, params={"token": token}, timeout=30)
+        s_resp.raise_for_status()
+        status_data = s_resp.json().get("data", {})
+        status = status_data.get("status", "")
 
+        if status == "SUCCEEDED":
+            print(f"[OK] Run Apify {run_id} terminé avec succès.")
+            break
 
-def is_second_half(item: dict) -> bool:
-    status_desc = str(item.get("statusDescription") or "").strip().lower()
-    if any(k in status_desc for k in ("2nd half", "second half", "2st half")):
-        return True
+        if status in {"FAILED", "ABORTED", "TIMED-OUT", "TIMED_OUT"}:
+            raise RuntimeError(f"[ERREUR] Le run Apify {run_id} s'est arrêté avec le statut : {status}")
 
-    status_obj = item.get("status")
-    if isinstance(status_obj, dict):
-        s_desc = str(status_obj.get("description") or "").strip().lower()
-        s_type = str(status_obj.get("type") or "").strip().lower()
-        if any(k in s_desc for k in ("2nd half", "second half")) or s_type == "inprogress":
-            for side in ("homeScore", "awayScore"):
-                sc = item.get(side)
-                if isinstance(sc, dict) and sc.get("period2") is not None:
-                    return True
-            changes = item.get("changes")
-            if isinstance(changes, dict) and isinstance(changes.get("changes"), list):
-                if any("period2" in str(c).lower() for c in changes["changes"]):
-                    return True
-    return False
-
-
-def match_status_ok(item: dict):
-    """
-    Retourne (True, "HT") si le match est à la mi-temps,
-    (True, "2MT ~XXm (+YYm)") si en 2e mi-temps avec <= MAX_MINUTES_2MT écoulées,
-    sinon (False, None).
-    """
-    status_desc = str(item.get("statusDescription") or "").strip().lower()
-    if status_desc == "halftime":
-        return True, "HT"
-
-    if is_second_half(item):
-        elapsed_min = elapsed_minutes_since_period_start(item)
-        if elapsed_min is not None and elapsed_min <= MAX_MINUTES_2MT:
-            est_match_min = 45.0 + elapsed_min
-            return True, f"2MT ~{est_match_min:.0f}' (+{elapsed_min:.1f}m)"
-
-    return False, None
-
-
-def extract_expected_goals(statistics, preferred_periods=("1ST", "ALL")):
-    if not isinstance(statistics, list) or not statistics:
-        return None, None
-
-    period_blocks = []
-    for block in statistics:
-        if isinstance(block, dict):
-            period_name = str(block.get("period") or "").strip().upper()
-            period_blocks.append((period_name, block))
-
-    ordered_blocks = []
-    seen_ids = set()
-
-    for target_period in preferred_periods:
-        for p_name, block in period_blocks:
-            if p_name == target_period and id(block) not in seen_ids:
-                ordered_blocks.append(block)
-                seen_ids.add(id(block))
-
-    for _, block in period_blocks:
-        if id(block) not in seen_ids:
-            ordered_blocks.append(block)
-            seen_ids.add(id(block))
-
-    for block in ordered_blocks:
-        groups = block.get("groups")
-        if not isinstance(groups, list):
-            continue
-        for group in groups:
-            if not isinstance(group, dict):
-                continue
-            items = group.get("statisticsItems")
-            if not isinstance(items, list):
-                continue
-            for stat in items:
-                if not isinstance(stat, dict):
-                    continue
-                name = str(stat.get("name") or "").strip().lower()
-                key = str(stat.get("key") or "").strip().lower()
-                if name == "expected goals" or key in ("expectedgoals", "expected_goals", "xg"):
-                    home_raw = stat.get("homeValue") if stat.get("homeValue") is not None else stat.get("home")
-                    away_raw = stat.get("awayValue") if stat.get("awayValue") is not None else stat.get("away")
-                    home_xg = to_float(home_raw)
-                    away_xg = to_float(away_raw)
-                    if home_xg is not None or away_xg is not None:
-                        return home_xg, away_xg
-
-    return None, None
-
-
-def get_team_name(item: dict, side: str, fallback: str) -> str:
-    if side == "home":
-        candidates = [
-            item.get("homeTeam"),
-            (item.get("homeTeam") or {}).get("name") if isinstance(item.get("homeTeam"), dict) else None,
-            item.get("home_team"),
-        ]
+        time.sleep(poll_interval_sec)
     else:
-        candidates = [
-            item.get("awayTeam"),
-            (item.get("awayTeam") or {}).get("name") if isinstance(item.get("awayTeam"), dict) else None,
-            item.get("away_team"),
-        ]
-    for c in candidates:
-        if isinstance(c, str) and c.strip():
-            return c.strip()
-    return fallback
+        raise TimeoutError(f"[ERREUR] Délai dépassé ({timeout_sec}s) en attendant la fin du run {run_id}.")
+
+    items_url = f"https://api.apify.com/v2/datasets/{dataset_id}/items"
+    i_resp = requests.get(items_url, params={"token": token, "clean": "true"}, timeout=60)
+    i_resp.raise_for_status()
+
+    items = i_resp.json()
+    if not isinstance(items, list):
+        raise RuntimeError(f"[ERREUR] Format inattendu des items du dataset : {type(items)}")
+
+    print(f"[INFO] Total d'items récupérés depuis Apify : {len(items)}")
+    return items
 
 
-def extract_numeric_scores(item: dict):
-    home_score = item.get("homeScore")
-    away_score = item.get("awayScore")
-    if isinstance(home_score, dict):
-        home_score = home_score.get("current") if home_score.get("current") is not None else home_score.get("display")
-    if isinstance(away_score, dict):
-        away_score = away_score.get("current") if away_score.get("current") is not None else away_score.get("display")
-
-    h = to_float(home_score)
-    a = to_float(away_score)
-    if h is None or a is None:
-        return None, None
-    return int(h), int(a)
+def to_float(value: Any, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def get_score_text(item: dict) -> str:
-    h_goals, a_goals = extract_numeric_scores(item)
-    if h_goals is not None and a_goals is not None:
-        return f"{h_goals} - {a_goals}"
-    return str(item.get("score") or "N/A")
+def to_int(value: Any, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
 
 
-def ecart_buts_ok(item: dict, max_ecart: int = MAX_ECART_BUTS) -> bool:
-    h_goals, a_goals = extract_numeric_scores(item)
-    if h_goals is None or a_goals is None:
-        return False
-    return abs(h_goals - a_goals) <= max_ecart
-
-
-def get_tournament_name(item: dict) -> str:
-    tournament = item.get("tournament")
-    if isinstance(tournament, dict):
-        name = tournament.get("name")
-        if name:
-            return str(name)
-    elif isinstance(tournament, str) and tournament.strip():
-        return tournament.strip()
-    return "Compétition inconnue"
-
-
-def matches_xg_rules(home_xg, away_xg) -> bool:
-    if home_xg is None or away_xg is None:
-        return False
-
-    return (
-        max(home_xg, away_xg) >= XG_EQUIPE_MIN
-        and abs(home_xg - away_xg) >= ECART_XG_MIN
+def extract_match_fields(item: dict[str, Any]) -> dict[str, Any]:
+    """Extrait les champs utiles avec repli souple selon la structure retournée par le scraper."""
+    home_team = (
+        item.get("homeTeamName")
+        or item.get("home_team")
+        or (item.get("homeTeam") or {}).get("name")
+        or "Home"
+    )
+    away_team = (
+        item.get("awayTeamName")
+        or item.get("away_team")
+        or (item.get("awayTeam") or {}).get("name")
+        or "Away"
     )
 
+    status = str(
+        item.get("status")
+        or item.get("matchStatus")
+        or item.get("period")
+        or (item.get("statusDetail") or {}).get("description")
+        or ""
+    ).strip()
 
-def fetch_apify_dataset_items(token: str, dataset_id: str = "", actor_id: str = "") -> list:
-    headers = {"Authorization": f"Bearer {token}"}
+    home_score = to_int(
+        item.get("homeScore")
+        if item.get("homeScore") is not None
+        else (item.get("home_score") if item.get("home_score") is not None else (item.get("homeScoreDetail") or {}).get("current"))
+    )
+    away_score = to_int(
+        item.get("awayScore")
+        if item.get("awayScore") is not None
+        else (item.get("away_score") if item.get("away_score") is not None else (item.get("awayScoreDetail") or {}).get("current"))
+    )
 
-    if dataset_id:
-        url = f"https://api.apify.com/v2/datasets/{dataset_id}/items"
-        resp = requests.get(url, headers=headers, params={"clean": "true"}, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        return data if isinstance(data, list) else []
+    home_xg = to_float(
+        item.get("home_xg")
+        if item.get("home_xg") is not None
+        else (item.get("homeXg") if item.get("homeXg") is not None else item.get("homeXG"))
+    )
+    away_xg = to_float(
+        item.get("away_xg")
+        if item.get("away_xg") is not None
+        else (item.get("awayXg") if item.get("awayXg") is not None else item.get("awayXG"))
+    )
 
-    if actor_id:
-        last_run_url = f"https://api.apify.com/v2/acts/{actor_id}/runs/last"
-        run_resp = requests.get(last_run_url, headers=headers, timeout=30)
-        run_resp.raise_for_status()
-        run_data = run_resp.json().get("data") or {}
-        ds_id = run_data.get("defaultDatasetId")
-        if not ds_id:
-            print("[INFO] Aucun defaultDatasetId trouvé sur le dernier run Apify.")
-            return []
+    start_ts_raw = item.get("currentPeriodStartTimestamp") or item.get("periodStartTimestamp")
+    start_ts = to_float(start_ts_raw, default=-1.0)
+    if start_ts > 1e11:
+        start_ts = start_ts / 1000.0
 
-        items_url = f"https://api.apify.com/v2/datasets/{ds_id}/items"
-        items_resp = requests.get(items_url, headers=headers, params={"clean": "true"}, timeout=30)
-        items_resp.raise_for_status()
-        items_data = items_resp.json()
-        return items_data if isinstance(items_data, list) else []
+    tournament = (
+        item.get("tournamentName")
+        or item.get("league")
+        or (item.get("tournament") or {}).get("name")
+        or ""
+    )
 
-    print("[ERREUR] Renseignez APIFY_DATASET_ID ou APIFY_ACTOR_ID dans les variables d'environnement.", file=sys.stderr)
-    sys.exit(1)
-
-
-def send_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
+    return {
+        "home_team": str(home_team),
+        "away_team": str(away_team),
+        "status": status,
+        "home_score": home_score,
+        "away_score": away_score,
+        "home_xg": home_xg,
+        "away_xg": away_xg,
+        "period_start_ts": start_ts,
+        "tournament": str(tournament),
     }
-    resp = requests.post(url, json=payload, timeout=20)
+
+
+def is_match_eligible(match: dict[str, Any], now_ts: float) -> tuple[bool, str]:
+    status_lower = match["status"].lower()
+
+    is_halftime = status_lower in {"halftime", "ht", "half time"}
+    is_second_half = status_lower in {"2nd half", "second half", "2h", "2mt"}
+
+    if not (is_halftime or is_second_half):
+        return False, f"statut ignoré ({match['status']})"
+
+    elapsed_min = None
+    if is_second_half:
+        start_ts = match["period_start_ts"]
+        if start_ts <= 0:
+            return False, "currentPeriodStartTimestamp manquant en 2nd half"
+        elapsed_sec = now_ts - start_ts
+        elapsed_min = elapsed_sec / 60.0
+        if elapsed_sec < 0 or elapsed_sec > 15 * 60:
+            return False, f"hors fenêtre 15 min 2MT ({elapsed_min:.1f} min)"
+
+    max_xg = max(match["home_xg"], match["away_xg"])
+    xg_spread = abs(match["home_xg"] - match["away_xg"])
+    score_gap = abs(match["home_score"] - match["away_score"])
+
+    if max_xg < 0.40:
+        return False, f"max xG < 0.40 ({max_xg:.2f})"
+
+    if xg_spread < 0.35:
+        return False, f"écart xG < 0.35 ({xg_spread:.2f})"
+
+    if score_gap > 1:
+        return False, f"écart score > 1 ({score_gap})"
+
+    if is_halftime:
+        return True, "Halftime"
+    return True, f"2nd half ({elapsed_min:.1f} min)"
+
+
+def send_telegram_alert(bot_token: str, chat_id: str, match: dict[str, Any], window_label: str) -> None:
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    xg_spread = abs(match["home_xg"] - match["away_xg"])
+    tournament_line = f"🏆 *Compétition :* {match['tournament']}\n" if match["tournament"] else ""
+
+    message = (
+        f"⚽ *ALERTE xG LIVE*\n"
+        f"{tournament_line}"
+        f"🏟 *{match['home_team']}* vs *{match['away_team']}*\n"
+        f"📊 *Score :* {match['home_score']} - {match['away_score']}\n"
+        f"⏱ *Moment :* {window_label}\n"
+        f"📈 *xG :* {match['home_xg']:.2f} - {match['away_xg']:.2f} (écart : {xg_spread:.2f})"
+    )
+
+    resp = requests.post(
+        url,
+        json={
+            "chat_id": chat_id,
+            "text": message,
+            "parse_mode": "Markdown",
+        },
+        timeout=20,
+    )
     resp.raise_for_status()
 
 
-def main():
-    apify_token = get_env_var("APIFY_TOKEN")
-    apify_dataset_id = os.getenv("APIFY_DATASET_ID", "").strip()
-    apify_actor_id = os.getenv("APIFY_ACTOR_ID", "").strip()
-    telegram_token = get_env_var("TELEGRAM_BOT_TOKEN")
-    telegram_chat_id = get_env_var("TELEGRAM_CHAT_ID")
+def main() -> None:
+    apify_token = get_env("APIFY_TOKEN")
+    apify_actor_id = get_env("APIFY_ACTOR_ID")
+    telegram_bot_token = get_env("TELEGRAM_BOT_TOKEN")
+    telegram_chat_id = get_env("TELEGRAM_CHAT_ID")
 
-    items = fetch_apify_dataset_items(
+    items = run_apify_actor_and_fetch_items(
         token=apify_token,
-        dataset_id=apify_dataset_id,
         actor_id=apify_actor_id,
     )
-    print(f"[INFO] Total d'items récupérés depuis Apify : {len(items)}")
 
-    candidate_items = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        ok_time, fenetre_label = match_status_ok(it)
-        if ok_time:
-            candidate_items.append((it, fenetre_label))
-
-    print(f"[INFO] Matchs éligibles (Halftime ou 2MT <= {MAX_MINUTES_2MT:.0f}m depuis début 2MT) : {len(candidate_items)}")
-
+    now_ts = time.time()
     alerts_sent = 0
-    for item, fenetre_label in candidate_items:
-        match_id = item.get("id", "N/A")
-        home_team = get_team_name(item, "home", "Home")
-        away_team = get_team_name(item, "away", "Away")
-        tournament = get_tournament_name(item)
-        score_text = get_score_text(item)
-        status_desc = item.get("statusDescription", fenetre_label)
 
-        home_xg, away_xg = extract_expected_goals(item.get("statistics"))
-        print(
-            f"[DEBUG] Match {match_id} ({home_team} vs {away_team}) | "
-            f"Fenêtre={fenetre_label} ({status_desc}) | Score={score_text} | xG=({home_xg}, {away_xg})"
-        )
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        match = extract_match_fields(item)
+        eligible, reason = is_match_eligible(match, now_ts)
+        label = f"{match['home_team']} vs {match['away_team']}"
 
-        if not ecart_buts_ok(item):
-            print(f"[SKIP] Match {match_id} ignoré (écart de buts > {MAX_ECART_BUTS} ou score manquant).")
+        if not eligible:
+            print(f"[SKIP] {label} -> {reason}")
             continue
 
-        if not matches_xg_rules(home_xg, away_xg):
-            print(f"[SKIP] Match {match_id} ignoré (xG manquant ou hors règles).")
-            continue
-
-        total_val = home_xg + away_xg
-        ecart_val = abs(home_xg - away_xg)
-
-        message = (
-            f"⚽ <b>ALERTE xG ({fenetre_label})</b>\n"
-            f"🏆 <b>Compétition :</b> {tournament}\n"
-            f"🆚 <b>Match :</b> {home_team} vs {away_team}\n"
-            f"⏱ <b>Statut :</b> {status_desc} ({fenetre_label}) | <b>Score :</b> {score_text}\n"
-            f"📊 <b>xG :</b> {home_xg:.2f} - {away_xg:.2f} (Total : <b>{total_val:.2f}</b>)\n"
-            f"📈 <b>Écart xG :</b> {ecart_val:.2f}\n"
-            f"🆔 <b>ID :</b> <code>{match_id}</code>"
+        send_telegram_alert(
+            bot_token=telegram_bot_token,
+            chat_id=telegram_chat_id,
+            match=match,
+            window_label=reason,
         )
-
-        try:
-            send_telegram_message(telegram_token, telegram_chat_id, message)
-            alerts_sent += 1
-            print(f"[OK] Alerte Telegram envoyée pour le match {match_id}.")
-        except requests.RequestException as exc:
-            print(f"[ERREUR TELEGRAM] Match {match_id} : {exc}", file=sys.stderr)
+        alerts_sent += 1
+        print(f"[OK] Alerte Telegram envoyée pour {label} ({reason})")
 
     print(f"[FIN] Terminé. Alertes envoyées : {alerts_sent}")
 
