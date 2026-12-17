@@ -1,13 +1,12 @@
-name: Alerte xG Halftime Telegram
+name: Run Alerte xG
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "*/5 * * * *"
 
 jobs:
   run-alerte-xg:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,7 +22,6 @@ jobs:
       - name: Run alerte_xg.py
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          APIFY_DATASET_ID: ${{ secrets.APIFY_DATASET_ID }}
           APIFY_ACTOR_ID: ${{ secrets.APIFY_ACTOR_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
