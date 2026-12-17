@@ -1,10 +1,12 @@
-name: Radar HT
+name: Alerte xG Halftime Telegram
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
 
 jobs:
-  run-radar:
+  run-alerte-xg:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -16,11 +18,13 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install requests
 
-      - name: Run radar script
+      - name: Run alerte_xg.py
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_DATASET_ID: ${{ secrets.APIFY_DATASET_ID }}
+          APIFY_ACTOR_ID: ${{ secrets.APIFY_ACTOR_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python alerte_xg.py
