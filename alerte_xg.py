@@ -1,242 +1,256 @@
 import os
+import sys
 import requests
-from dotenv import load_dotenv
-
-load_dotenv()
-
-APIFY_TOKEN = os.getenv("APIFY_TOKEN", "").strip()
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-ACTOR_ID = "abotapi~sofascore-scraper"
-MAX_ITEMS = int(os.getenv("MAX_ITEMS", "25"))
-XG_MINIMUM = float(os.getenv("XG_MINIMUM", "0.50"))
-ECART_XG_MINIMUM = float(os.getenv("ECART_XG_MINIMUM", "0.30"))
-# Si True, envoie aussi une alerte HT si xG chiffré absent mais hasXg=True (ou score HT intéressant)
-ALERTER_SANS_XG_CHIFFRE = os.getenv("ALERTER_SANS_XG_CHIFFRE", "true").lower() == "true"
 
 
-def _to_float(val):
-    if val is None or isinstance(val, bool):
+# --- Configuration des seuils xG à la mi-temps (à ajuster selon vos règles) ---
+MIN_TOTAL_XG = 1.5      # Somme xG domicile + xG extérieur minimum (mettre 0.0 pour désactiver)
+MIN_SINGLE_XG = 0.0     # xG minimum pour au moins une des deux équipes (mettre 0.0 pour désactiver)
+REQUIRE_BOTH_XG = True  # True = exige que home_xg et away_xg soient tous deux présents
+
+
+def get_env_var(name: str, required: bool = True) -> str:
+    val = os.getenv(name, "").strip()
+    if required and not val:
+        print(f"[ERREUR] Variable d'environnement manquante : {name}", file=sys.stderr)
+        sys.exit(1)
+    return val
+
+
+def to_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip().replace(",", ".")
+    if not s:
         return None
     try:
-        return float(val)
-    except (ValueError, TypeError):
+        return float(s)
+    except ValueError:
         return None
 
 
-def _to_int(val, default=0):
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        return int(val)
-    except (ValueError, TypeError):
-        return default
+def is_halftime(item: dict) -> bool:
+    status_desc = str(item.get("statusDescription") or "").strip().lower()
+    return status_desc == "halftime"
 
 
-def lancer_et_recuperer_apify():
-    if not APIFY_TOKEN:
-        raise ValueError("APIFY_TOKEN manquant dans l'environnement.")
+def extract_expected_goals(statistics, preferred_periods=("1ST", "ALL")):
+    """
+    Parcourt item['statistics'] pour extraire (home_xg, away_xg) depuis 'Expected goals'.
+    Priorise les périodes dans preferred_periods ('1ST' puis 'ALL'), avec repli sur toute période.
+    """
+    if not isinstance(statistics, list) or not statistics:
+        return None, None
 
-    url = f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
-    params = {
-        "token": APIFY_TOKEN,
-        "limit": MAX_ITEMS,
-    }
-    payload = {
-        "useApifyProxy": False,
-        "includeStatistics": True,
-        "maxItems": MAX_ITEMS,
-    }
+    # Indexer les blocs de statistiques par période
+    period_blocks = []
+    for block in statistics:
+        if isinstance(block, dict):
+            period_name = str(block.get("period") or "").strip().upper()
+            period_blocks.append((period_name, block))
 
-    resp = requests.post(url, params=params, json=payload, timeout=180)
-    resp.raise_for_status()
-    data = resp.json()
-    return data if isinstance(data, list) else []
+    ordered_blocks = []
+    seen_ids = set()
 
+    for target_period in preferred_periods:
+        for p_name, block in period_blocks:
+            if p_name == target_period and id(block) not in seen_ids:
+                ordered_blocks.append(block)
+                seen_ids.add(id(block))
 
-def _extraire_xg(item, raw):
-    sources = [d for d in (item, raw) if isinstance(d, dict)]
-    home_keys = ["homeXg", "homeExpectedGoals", "xgHome", "home_xg"]
-    away_keys = ["awayXg", "awayExpectedGoals", "xgAway", "away_xg"]
+    for _, block in period_blocks:
+        if id(block) not in seen_ids:
+            ordered_blocks.append(block)
+            seen_ids.add(id(block))
 
-    home_xg = None
-    away_xg = None
+    for block in ordered_blocks:
+        groups = block.get("groups")
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            items = group.get("statisticsItems")
+            if not isinstance(items, list):
+                continue
+            for stat in items:
+                if not isinstance(stat, dict):
+                    continue
+                name = str(stat.get("name") or "").strip().lower()
+                key = str(stat.get("key") or "").strip().lower()
+                if name == "expected goals" or key in ("expectedgoals", "expected_goals", "xg"):
+                    home_raw = stat.get("homeValue") if stat.get("homeValue") is not None else stat.get("home")
+                    away_raw = stat.get("awayValue") if stat.get("awayValue") is not None else stat.get("away")
+                    home_xg = to_float(home_raw)
+                    away_xg = to_float(away_raw)
+                    if home_xg is not None or away_xg is not None:
+                        return home_xg, away_xg
 
-    for src in sources:
-        for k in home_keys:
-            if home_xg is None and k in src:
-                home_xg = _to_float(src.get(k))
-        for k in away_keys:
-            if away_xg is None and k in src:
-                away_xg = _to_float(src.get(k))
-
-    # Recherche éventuelle dans un dictionnaire statistics s'il existe
-    for src in sources:
-        stats = src.get("statistics")
-        if isinstance(stats, dict):
-            for k in home_keys:
-                if home_xg is None and k in stats:
-                    home_xg = _to_float(stats.get(k))
-            for k in away_keys:
-                if away_xg is None and k in stats:
-                    away_xg = _to_float(stats.get(k))
-
-    return home_xg, away_xg
-
-
-def est_mitemps_ou_fin_ht(item, raw):
-    status_obj = raw.get("status") if isinstance(raw.get("status"), dict) else {}
-    status_type = str(
-        status_obj.get("type")
-        or item.get("statusType")
-        or raw.get("statusType")
-        or ""
-    ).lower()
-    status_code = _to_int(
-        status_obj.get("code")
-        if status_obj.get("code") is not None
-        else item.get("statusCode", raw.get("statusCode")),
-        default=-1,
-    )
-    status_desc = str(
-        status_obj.get("description")
-        or item.get("status")
-        or raw.get("status")
-        or ""
-    ).lower()
-
-    # Code 31 sur SofaScore correspond généralement à la mi-temps (HT)
-    if status_code == 31 or "halftime" in status_desc or "ht" in status_desc.split():
-        return True
-
-    # Si le match est en cours (inprogress), vérifier la minute si disponible
-    if status_type == "inprogress":
-        time_obj = raw.get("time") if isinstance(raw.get("time"), dict) else {}
-        minute = _to_int(
-            item.get("minute")
-            if item.get("minute") is not None
-            else raw.get("minute", time_obj.get("played")),
-            default=-1,
-        )
-        if 44 <= minute <= 50:
-            return True
-
-    return False
+    return None, None
 
 
-def convertir_item_sofascore(item):
-    if not isinstance(item, dict):
-        return None
-
-    raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
-
-    home_team = (
-        item.get("homeTeam")
-        or (raw.get("homeTeam", {}).get("name") if isinstance(raw.get("homeTeam"), dict) else raw.get("homeTeam"))
-        or "Équipe Domicile"
-    )
-    away_team = (
-        item.get("awayTeam")
-        or (raw.get("awayTeam", {}).get("name") if isinstance(raw.get("awayTeam"), dict) else raw.get("awayTeam"))
-        or "Équipe Extérieur"
-    )
-
-    home_score = (
-        item.get("homeScore")
-        if item.get("homeScore") is not None
-        else (raw.get("homeScore", {}).get("current") if isinstance(raw.get("homeScore"), dict) else raw.get("homeScore"))
-    )
-    away_score = (
-        item.get("awayScore")
-        if item.get("awayScore") is not None
-        else (raw.get("awayScore", {}).get("current") if isinstance(raw.get("awayScore"), dict) else raw.get("awayScore"))
-    )
-
-    home_score_num = _to_int(home_score, default=0)
-    away_score_num = _to_int(away_score, default=0)
-
-    has_xg = bool(item.get("hasXg") if item.get("hasXg") is not None else raw.get("hasXg", False))
-    home_xg, away_xg = _extraire_xg(item, raw)
-
-    return {
-        "id": item.get("id") or raw.get("id"),
-        "home_team": str(home_team),
-        "away_team": str(away_team),
-        "home_score": home_score_num,
-        "away_score": away_score_num,
-        "has_xg": has_xg,
-        "home_xg": home_xg,
-        "away_xg": away_xg,
-        "is_ht": est_mitemps_ou_fin_ht(item, raw),
-    }
+def get_team_name(item: dict, side: str, fallback: str) -> str:
+    if side == "home":
+        candidates = [
+            item.get("homeTeam"),
+            (item.get("homeTeam") or {}).get("name") if isinstance(item.get("homeTeam"), dict) else None,
+            item.get("home_team"),
+        ]
+    else:
+        candidates = [
+            item.get("awayTeam"),
+            (item.get("awayTeam") or {}).get("name") if isinstance(item.get("awayTeam"), dict) else None,
+            item.get("away_team"),
+        ]
+    for c in candidates:
+        if isinstance(c, str) and c.strip():
+            return c.strip()
+    return fallback
 
 
-def match_eligible(match):
-    if not match or not match["is_ht"]:
+def get_score_text(item: dict) -> str:
+    home_score = item.get("homeScore")
+    away_score = item.get("awayScore")
+    if isinstance(home_score, dict):
+        home_score = home_score.get("current") or home_score.get("display")
+    if isinstance(away_score, dict):
+        away_score = away_score.get("current") or away_score.get("display")
+
+    if home_score is not None and away_score is not None:
+        return f"{home_score} - {away_score}"
+    return str(item.get("score") or "N/A")
+
+
+def get_tournament_name(item: dict) -> str:
+    tournament = item.get("tournament")
+    if isinstance(tournament, dict):
+        name = tournament.get("name")
+        if name:
+            return str(name)
+    elif isinstance(tournament, str) and tournament.strip():
+        return tournament.strip()
+    return "Compétition inconnue"
+
+
+def matches_xg_rules(home_xg, away_xg) -> bool:
+    if REQUIRE_BOTH_XG and (home_xg is None or away_xg is None):
         return False
 
-    h_xg = match["home_xg"]
-    a_xg = match["away_xg"]
+    h = home_xg if home_xg is not None else 0.0
+    a = away_xg if away_xg is not None else 0.0
+    total_xg = h + a
 
-    if h_xg is not None and a_xg is not None:
-        max_xg = max(h_xg, a_xg)
-        ecart_xg = abs(h_xg - a_xg)
-        return max_xg >= XG_MINIMUM and ecart_xg >= ECART_XG_MINIMUM
+    if MIN_TOTAL_XG > 0 and total_xg < MIN_TOTAL_XG:
+        return False
 
-    if ALERTER_SANS_XG_CHIFFRE and match["has_xg"]:
-        return True
+    if MIN_SINGLE_XG > 0 and max(h, a) < MIN_SINGLE_XG:
+        return False
 
-    return False
-
-
-def formater_alerte(match):
-    xg_txt = (
-        f"{match['home_xg']:.2f} - {match['away_xg']:.2f}"
-        if match["home_xg"] is not None and match["away_xg"] is not None
-        else f"non chiffré (hasXg={match['has_xg']})"
-    )
-    return (
-        f"⏱️ <b>RADAR HT</b>\n"
-        f"⚽ <b>{match['home_team']}</b> vs <b>{match['away_team']}</b>\n"
-        f"📊 Score : <b>{match['home_score']} - {match['away_score']}</b>\n"
-        f"🎯 xG : <b>{xg_txt}</b>"
-    )
+    return True
 
 
-def envoyer_telegram(texte):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        raise ValueError("TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID manquant.")
+def fetch_apify_dataset_items(token: str, dataset_id: str = "", actor_id: str = "") -> list:
+    headers = {"Authorization": f"Bearer {token}"}
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    if dataset_id:
+        url = f"https://api.apify.com/v2/datasets/{dataset_id}/items"
+        resp = requests.get(url, headers=headers, params={"clean": "true"}, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
+
+    if actor_id:
+        # Récupère le dernier run de l'Actor puis lit son defaultDatasetId
+        last_run_url = f"https://api.apify.com/v2/acts/{actor_id}/runs/last"
+        run_resp = requests.get(last_run_url, headers=headers, timeout=30)
+        run_resp.raise_for_status()
+        run_data = run_resp.json().get("data") or {}
+        ds_id = run_data.get("defaultDatasetId")
+        if not ds_id:
+            print("[INFO] Aucun defaultDatasetId trouvé sur le dernier run Apify.")
+            return []
+
+        items_url = f"https://api.apify.com/v2/datasets/{ds_id}/items"
+        items_resp = requests.get(items_url, headers=headers, params={"clean": "true"}, timeout=30)
+        items_resp.raise_for_status()
+        items_data = items_resp.json()
+        return items_data if isinstance(items_data, list) else []
+
+    print("[ERREUR] Renseignez APIFY_DATASET_ID ou APIFY_ACTOR_ID dans les variables d'environnement.", file=sys.stderr)
+    sys.exit(1)
+
+
+def send_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": texte,
+        "chat_id": chat_id,
+        "text": text,
         "parse_mode": "HTML",
+        "disable_web_page_preview": True,
     }
-    resp = requests.post(url, json=payload, timeout=30)
+    resp = requests.post(url, json=payload, timeout=20)
     resp.raise_for_status()
 
 
 def main():
-    items = lancer_et_recuperer_apify()
-    print(f"Items reçus d'Apify : {len(items)}")
+    apify_token = get_env_var("APIFY_TOKEN")
+    apify_dataset_id = os.getenv("APIFY_DATASET_ID", "").strip()
+    apify_actor_id = os.getenv("APIFY_ACTOR_ID", "").strip()
+    telegram_token = get_env_var("TELEGRAM_BOT_TOKEN")
+    telegram_chat_id = get_env_var("TELEGRAM_CHAT_ID")
 
-    alertes_envoyees = 0
-    for item in items:
-        match = convertir_item_sofascore(item)
-        if not match:
-            continue
+    items = fetch_apify_dataset_items(
+        token=apify_token,
+        dataset_id=apify_dataset_id,
+        actor_id=apify_actor_id,
+    )
+    print(f"[INFO] Total d'items récupérés depuis Apify : {len(items)}")
+
+    halftime_items = [it for it in items if isinstance(it, dict) and is_halftime(it)]
+    print(f"[INFO] Matchs avec statusDescription == 'Halftime' : {len(halftime_items)}")
+
+    alerts_sent = 0
+    for item in halftime_items:
+        match_id = item.get("id", "N/A")
+        home_team = get_team_name(item, "home", "Home")
+        away_team = get_team_name(item, "away", "Away")
+        tournament = get_tournament_name(item)
+        score_text = get_score_text(item)
+        status_desc = item.get("statusDescription", "Halftime")
+
+        home_xg, away_xg = extract_expected_goals(item.get("statistics"))
         print(
-            f"Match lu: {match['home_team']} vs {match['away_team']} | "
-            f"Score: {match['home_score']}-{match['away_score']} | "
-            f"HT: {match['is_ht']} | xG: {match['home_xg']}/{match['away_xg']} (hasXg={match['has_xg']})"
+            f"[DEBUG] Match {match_id} ({home_team} vs {away_team}) | "
+            f"Status={status_desc} | Score={score_text} | xG=({home_xg}, {away_xg})"
         )
-        if match_eligible(match):
-            envoyer_telegram(formater_alerte(match))
-            alertes_envoyees += 1
 
-    print(f"Alertes Telegram envoyées : {alertes_envoyees}")
+        if not matches_xg_rules(home_xg, away_xg):
+            print(f"[SKIP] Match {match_id} ignoré (xG manquant ou sous le seuil).")
+            continue
+
+        h_str = f"{home_xg:.2f}" if home_xg is not None else "N/A"
+        a_str = f"{away_xg:.2f}" if away_xg is not None else "N/A"
+        total_val = (home_xg or 0.0) + (away_xg or 0.0)
+
+        message = (
+            f"⚽ <b>ALERTE xG MI-TEMPS (HT)</b>\n"
+            f"🏆 <b>Compétition :</b> {tournament}\n"
+            f"🆚 <b>Match :</b> {home_team} vs {away_team}\n"
+            f"⏱ <b>Statut :</b> {status_desc} | <b>Score :</b> {score_text}\n"
+            f"📊 <b>xG :</b> {h_str} - {a_str} (Total : <b>{total_val:.2f}</b>)\n"
+            f"🆔 <b>ID :</b> <code>{match_id}</code>"
+        )
+
+        try:
+            send_telegram_message(telegram_token, telegram_chat_id, message)
+            alerts_sent += 1
+            print(f"[OK] Alerte Telegram envoyée pour le match {match_id}.")
+        except requests.RequestException as exc:
+            print(f"[ERREUR TELEGRAM] Match {match_id} : {exc}", file=sys.stderr)
+
+    print(f"[FIN] Terminé. Alertes envoyées : {alerts_sent}")
 
 
 if __name__ == "__main__":
