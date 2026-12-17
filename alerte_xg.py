@@ -4,6 +4,55 @@ from typing import Any
 import requests
 
 
+APIFY_ACTOR_INPUT: dict[str, Any] = {
+    "emitExpired": False,
+    "emitUnchanged": False,
+    "expandTournamentMatches": False,
+    "includeH2H": False,
+    "includeIncidents": False,
+    "includeLineups": False,
+    "includeOdds": False,
+    "includePlayerHeatmaps": False,
+    "includeShotmap": False,
+    "includeSquad": False,
+    "includeStandings": False,
+    "includeStatistics": True,
+    "includeVotes": False,
+    "incrementalMode": False,
+    "maxItems": 20,
+    "mode": "live",
+    "notifyOnlyChanges": False,
+    "proxy": {
+        "useApifyProxy": False,
+    },
+    "searchType": "match",
+    "urls": [
+        "https://www.sofascore.com/football/match/athletic-club-londrina/xPsAfMc#id:15526334",
+        "https://www.sofascore.com/football/match/athletic-club-londrina/xPsAfMc?tab=statistics#id:15526334",
+        "https://www.sofascore.com/event/15526334",
+        "https://www.sofascore.com/arsenal-chelsea/RsR#id:12436911",
+        "https://www.sofascore.com/team/football/real-madrid/2829",
+        "https://www.sofascore.com/football/team/real-madrid/2829",
+        "https://www.sofascore.com/football/tournament/england/premier-league/17",
+        "https://www.sofascore.com/football/tournament/england/championship/18#id:77347",
+        "https://www.sofascore.com/tournament/football/england/premier-league/17#id:61627",
+        "https://www.sofascore.com/player/erling-haaland/839956",
+        "https://www.sofascore.com/football/player/kylian-mbappe/826643",
+        "https://www.sofascore.com/football/2026-10-15",
+        "https://m.sofascore.com/team/football/real-madrid/2829",
+        "https://www.sofascore.com/football/match/athletic-club-londrina/xPsAfMc",
+        "https://www.sofascore.com/tournament/football/england/premier-league/17",
+    ],
+    "tournamentSeasons": "current",
+    "sports": [
+        "football",
+    ],
+    "daysAhead": 0,
+    "maxNotifyListings": 50,
+    "notificationLimit": 5,
+}
+
+
 def get_env(name: str, required: bool = True) -> str:
     value = os.environ.get(name, "").strip()
     if required and not value:
@@ -14,15 +63,16 @@ def get_env(name: str, required: bool = True) -> str:
 def run_apify_actor_and_fetch_items(
     token: str,
     actor_id: str,
+    actor_input: dict[str, Any],
     poll_interval_sec: int = 5,
     timeout_sec: int = 300,
 ) -> list[dict[str, Any]]:
-    """Déclenche un run de l'Actor Apify, attend sa fin et retourne les items du dataset."""
+    """Déclenche un run de l'Actor Apify avec l'input configuré, attend sa fin et retourne les items."""
     safe_actor_id = actor_id.replace("/", "~")
     start_url = f"https://api.apify.com/v2/acts/{safe_actor_id}/runs"
 
     print(f"[INFO] Déclenchement du run Apify pour l'Actor : {safe_actor_id}")
-    resp = requests.post(start_url, params={"token": token}, json={}, timeout=30)
+    resp = requests.post(start_url, params={"token": token}, json=actor_input, timeout=30)
     resp.raise_for_status()
 
     run_data = resp.json().get("data", {})
@@ -226,6 +276,7 @@ def main() -> None:
     items = run_apify_actor_and_fetch_items(
         token=apify_token,
         actor_id=apify_actor_id,
+        actor_input=APIFY_ACTOR_INPUT,
     )
 
     now_ts = time.time()
