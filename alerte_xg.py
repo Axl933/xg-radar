@@ -3,9 +3,10 @@ import sys
 import requests
 
 
-# --- Configuration des règles xG à la mi-temps (Halftime) ---
-XG_EQUIPE_MIN = 0.40   # Au moins une équipe >= 0.40
+# --- Configuration des règles à la mi-temps (Halftime) ---
+XG_EQUIPE_MIN = 0.40   # Au moins une équipe >= 0.40 d'xG
 ECART_XG_MIN = 0.35    # Écart |home_xg - away_xg| >= 0.35
+MAX_ECART_BUTS = 1     # Écart de buts au score maximum autorisé (<= 1)
 
 
 def get_env_var(name: str, required: bool = True) -> str:
@@ -108,17 +109,33 @@ def get_team_name(item: dict, side: str, fallback: str) -> str:
     return fallback
 
 
-def get_score_text(item: dict) -> str:
+def extract_numeric_scores(item: dict):
     home_score = item.get("homeScore")
     away_score = item.get("awayScore")
     if isinstance(home_score, dict):
-        home_score = home_score.get("current") or home_score.get("display")
+        home_score = home_score.get("current") if home_score.get("current") is not None else home_score.get("display")
     if isinstance(away_score, dict):
-        away_score = away_score.get("current") or away_score.get("display")
+        away_score = away_score.get("current") if away_score.get("current") is not None else away_score.get("display")
 
-    if home_score is not None and away_score is not None:
-        return f"{home_score} - {away_score}"
+    h = to_float(home_score)
+    a = to_float(away_score)
+    if h is None or a is None:
+        return None, None
+    return int(h), int(a)
+
+
+def get_score_text(item: dict) -> str:
+    h_goals, a_goals = extract_numeric_scores(item)
+    if h_goals is not None and a_goals is not None:
+        return f"{h_goals} - {a_goals}"
     return str(item.get("score") or "N/A")
+
+
+def ecart_buts_ok(item: dict, max_ecart: int = MAX_ECART_BUTS) -> bool:
+    h_goals, a_goals = extract_numeric_scores(item)
+    if h_goals is None or a_goals is None:
+        return False
+    return abs(h_goals - a_goals) <= max_ecart
 
 
 def get_tournament_name(item: dict) -> str:
@@ -215,6 +232,10 @@ def main():
             f"[DEBUG] Match {match_id} ({home_team} vs {away_team}) | "
             f"Status={status_desc} | Score={score_text} | xG=({home_xg}, {away_xg})"
         )
+
+        if not ecart_buts_ok(item):
+            print(f"[SKIP] Match {match_id} ignoré (écart de buts > {MAX_ECART_BUTS} ou score manquant).")
+            continue
 
         if not matches_xg_rules(home_xg, away_xg):
             print(f"[SKIP] Match {match_id} ignoré (xG manquant ou hors règles).")
