@@ -2,12 +2,15 @@ name: Radar HT
 
 on:
   workflow_dispatch:
+  schedule:
+    # Samedi (6) et Dimanche (0) de 12h à 23h UTC, toutes les heures
+    - cron: "0 12-23 * * 0,6"
 
 jobs:
   run-radar:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -20,7 +23,7 @@ jobs:
 
       - name: Run radar script
         env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
         run: python alerte_xg.py
