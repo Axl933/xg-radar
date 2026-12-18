@@ -144,6 +144,30 @@ def get_nested_name(item: dict[str, Any], key: str) -> str | None:
     return None
 
 
+def extract_xg_from_statistics(item: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Tente d'extraire les xG depuis un bloc statistics (dict ou liste) si présent."""
+    stats = item.get("statistics")
+    if isinstance(stats, dict):
+        for k_home, k_away in (
+            ("expectedGoalsHome", "expectedGoalsAway"),
+            ("homeExpectedGoals", "awayExpectedGoals"),
+            ("home_xg", "away_xg"),
+            ("homeXg", "awayXg"),
+        ):
+            if k_home in stats or k_away in stats:
+                return to_float(stats.get(k_home)), to_float(stats.get(k_away))
+    elif isinstance(stats, list):
+        for entry in stats:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("key") or "").lower()
+            if "expected goals" in name or name in {"xg", "expectedgoals"}:
+                h = entry.get("homeValue") if entry.get("homeValue") is not None else entry.get("home")
+                a = entry.get("awayValue") if entry.get("awayValue") is not None else entry.get("away")
+                return to_float(h), to_float(a)
+    return None, None
+
+
 def extract_match_fields(item: dict[str, Any]) -> dict[str, Any]:
     """Extrait les champs utiles avec repli souple selon la structure retournée par le scraper."""
     home_team = (
@@ -160,7 +184,8 @@ def extract_match_fields(item: dict[str, Any]) -> dict[str, Any]:
     )
 
     status_raw = (
-        item.get("status")
+        item.get("statusDescription")
+        or item.get("status")
         or item.get("matchStatus")
         or item.get("period")
         or get_nested_name(item, "statusDetail")
@@ -182,15 +207,25 @@ def extract_match_fields(item: dict[str, Any]) -> dict[str, Any]:
         else (item.get("away_score") if item.get("away_score") is not None else away_score_detail.get("current"))
     )
 
+    stat_home_xg, stat_away_xg = extract_xg_from_statistics(item)
+
     home_xg = to_float(
         item.get("home_xg")
         if item.get("home_xg") is not None
-        else (item.get("homeXg") if item.get("homeXg") is not None else item.get("homeXG"))
+        else (
+            item.get("homeXg")
+            if item.get("homeXg") is not None
+            else (item.get("homeXG") if item.get("homeXG") is not None else stat_home_xg)
+        )
     )
     away_xg = to_float(
         item.get("away_xg")
         if item.get("away_xg") is not None
-        else (item.get("awayXg") if item.get("awayXg") is not None else item.get("awayXG"))
+        else (
+            item.get("awayXg")
+            if item.get("awayXg") is not None
+            else (item.get("awayXG") if item.get("awayXG") is not None else stat_away_xg)
+        )
     )
 
     start_ts_raw = item.get("currentPeriodStartTimestamp") or item.get("periodStartTimestamp")
