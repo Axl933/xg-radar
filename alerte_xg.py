@@ -1,7 +1,6 @@
 import json
 import os
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -45,7 +44,13 @@ def http_json(url: str, method: str = "GET", payload: dict | None = None, timeou
         return json.loads(body) if body else {}
 
 
-def start_and_wait_apify_run(token: str, actor_id: str, actor_input: dict, poll_interval: int = 5, max_wait: int = 300) -> tuple[str, str]:
+def start_and_wait_apify_run(
+    token: str,
+    actor_id: str,
+    actor_input: dict,
+    poll_interval: int = 5,
+    max_wait: int = 300,
+) -> tuple[str, str]:
     actor_encoded = urllib.parse.quote(actor_id, safe="")
     start_url = f"https://api.apify.com/v2/acts/{actor_encoded}/runs?token={urllib.parse.quote(token)}"
     print(f"[INFO] Déclenchement du run Apify pour l'Actor : {actor_id}")
@@ -116,8 +121,6 @@ def extract_match_name(match: dict) -> str:
 
 
 def extract_score(match: dict) -> tuple[int | None, int | None]:
-    for key in ("homeScore", "awayScore"):
-        pass
     home_obj = match.get("homeScore")
     away_obj = match.get("awayScore")
 
@@ -215,9 +218,6 @@ def extract_period_start_ts(match: dict) -> int | None:
 
 
 def extract_minute(match: dict) -> int | None:
-    time_obj = match.get("time")
-    if isinstance(time_obj, dict) and time_obj.get("initial") is not None:
-        pass
     start_ts = extract_period_start_ts(match)
     status = str(match.get("status") or "").lower()
     if start_ts and "2nd" in status:
@@ -261,13 +261,13 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> None:
 
 def main() -> None:
     apify_token = env_str("APIFY_TOKEN")
-    actor_id = env_str("APIFY_ACTOR_ID", "abotapi~sofascore-scraper")[cite: 5]
+    actor_id = env_str("APIFY_ACTOR_ID", "abotapi~sofascore-scraper")
     dataset_override = env_str("APIFY_DATASET_ID")
 
     telegram_token = env_str("TELEGRAM_BOT_TOKEN")
     telegram_chat_id = env_str("TELEGRAM_CHAT_ID")
 
-    min_xg = env_float("MIN_XG", 0.40)[cite: 5]
+    min_xg = env_float("MIN_XG", 0.40)
     min_xg_spread = env_float("MIN_XG_SPREAD", 0.35)
     max_score_gap = env_int("MAX_SCORE_GAP", 1)
     max_2nd_half_minute = env_int("MAX_2ND_HALF_MINUTE", 65)
@@ -325,8 +325,7 @@ def main() -> None:
             if score_gap > max_score_gap:
                 print(f"[SKIP] {name} -> écart de score trop grand ({home_score}:{away_score})")
                 continue
-        else:
-            score_str = "?"
+
         score_str = f"{home_score}:{away_score}" if (home_score is not None and away_score is not None) else "?"
 
         home_xg, away_xg, xg_period = extract_xg(match)
